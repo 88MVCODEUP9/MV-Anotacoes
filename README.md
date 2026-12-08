@@ -4,8 +4,8 @@ Um espaço simples, rápido e privado para escrever, organizar e consultar suas 
 
 O **MV Anotações** é um editor de notas em Markdown, com funcionamento **offline-first**: você não precisa criar conta, fazer login ou enviar suas anotações para a nuvem. O app roda diretamente no navegador e pode ser instalado no celular ou no computador como um aplicativo (PWA).
 
-## Conheça o app
-
+[## Conheça o app
+](https://pdariusxvii.github.io/mv-collection-exposicao/#/projeto/mv-anotacoes)
 <p align="center">
   <img src="CAPA/Captura%20de%20tela%20de%202026-12-07%2023-02-25.png" alt="Tela do MV Anotações com a lista de notas" width="210">
   <br>
