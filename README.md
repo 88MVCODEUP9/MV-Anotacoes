@@ -8,8 +8,11 @@ O **MV Anotações** é um editor de notas em Markdown, com funcionamento **offl
 
 <p align="center">
   <img src="CAPA/Captura%20de%20tela%20de%202026-12-07%2023-02-25.png" alt="Tela do MV Anotações com a lista de notas" width="210">
+  <br>
   <img src="CAPA/Captura%20de%20tela%20de%202026-12-07%2023-02-32.png" alt="Editor Markdown do MV Anotações" width="210">
+    <br>
   <img src="CAPA/Captura%20de%20tela%20de%202026-12-07%2023-02-39.png" alt="Visualização de uma nota no MV Anotações" width="210">
+    <br>
   <img src="CAPA/Captura%20de%20tela%20de%202026-12-07%2023-02-44.png" alt="Ferramentas e organização do MV Anotações" width="210">
 </p>
 
