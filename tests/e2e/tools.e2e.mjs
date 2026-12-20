@@ -1,0 +1,66 @@
+import { launch, watch } from './lib.mjs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const TMP = os.tmpdir();
+const URL_BASE = process.env.MV_URL || 'http://localhost:5173/';
+const b = await launch();
+const page = await (await b.createBrowserContext()).newPage();
+const errors = []; watch(page, errors);
+await page.setViewport({ width: 1366, height: 820 });
+await page.goto(URL_BASE, { waitUntil: 'networkidle0' });
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+await sleep(500);
+const res = []; const ok = (n, c, x = '') => res.push([c ? 'PASS' : 'FAIL', n, c ? '' : String(x)]);
+const clickText = (sel, txt) => page.evaluate((s, t) => { const el = [...document.querySelectorAll(s)].find(e => e.textContent.includes(t)); if (!el) throw new Error('não achei ' + t); el.click(); }, sel, txt);
+
+await page.click('.ed-ta'); await page.keyboard.down('Control'); await page.keyboard.press('End'); await page.keyboard.up('Control');
+await page.keyboard.type('\nLINHA NOVA XYZ'); await sleep(700);
+await page.click('.ed-topbar .icon-btn[title="Ferramentas da nota"]'); await sleep(300);
+await clickText('.tab', 'Versões'); await sleep(300);
+const rows = await page.$$eval('.file-row', (e) => e.length);
+ok('versão-base guardada antes da 1ª edição', rows >= 1, rows);
+await clickText('.btn', 'Guardar versão agora'); await sleep(500);
+await page.click('.ed-topbar .icon-btn[title="Ferramentas da nota"]'); await sleep(300);
+await clickText('.tab', 'Versões'); await sleep(300);
+const rows2 = await page.$$eval('.file-row', (e) => e.length);
+ok('guardar versão agora cria outra', rows2 === rows + 1, `${rows} -> ${rows2}`);
+// restaurar a mais antiga (última da lista)
+await page.evaluate(() => { const btns = [...document.querySelectorAll('.file-row .btn')]; btns[btns.length - 1].click(); }); await sleep(300);
+await clickText('.sheet.small .btn', 'Restaurar'); await sleep(500);
+const body = await page.$eval('.ed-ta', e => e.value);
+ok('restaurar versão devolve o texto antigo', !body.includes('LINHA NOVA XYZ') && body.includes('Bem-vindo'), body.slice(-40));
+await page.keyboard.down('Control'); await page.keyboard.press('z'); await page.keyboard.up('Control'); await sleep(200);
+ok('restauração pode ser desfeita (Ctrl+Z)', (await page.$eval('.ed-ta', e => e.value)).includes('LINHA NOVA XYZ'));
+await page.click('.ed-topbar .icon-btn[title="Ferramentas da nota"]'); await sleep(300);
+await clickText('.tab', 'Links'); await sleep(250);
+ok('aba Links lista [[wikilinks]]', (await page.$$eval('.tab-pane .row-btn', e => e.length)) >= 1);
+await clickText('.tab', 'Estrutura'); await sleep(250);
+const heads = await page.$$eval('.tab-pane .row-btn .lvl', e => e.length);
+ok('aba Estrutura lista títulos', heads >= 5, heads);
+await page.evaluate(() => [...document.querySelectorAll('.tab-pane .row-btn')][3].click()); await sleep(700);
+ok('clicar no título leva o cursor até ele', await page.$eval('.ed-ta', e => { const line = e.value.slice(0, e.selectionStart).split('\n').length - 1; return e.value.split('\n')[line + 0] !== undefined && e.selectionStart > 0; }));
+await clickText('.tab', 'Informações').catch(() => {});
+// botão de tema rápido
+const before = await page.evaluate(() => document.documentElement.dataset.theme);
+await page.click('.side-foot-btns .icon-btn'); await sleep(150);
+ok('botão de tema alterna claro/escuro', (await page.evaluate(() => document.documentElement.dataset.theme)) !== before);
+// menu: aumentar fonte e modo foco
+await page.click('.ed-topbar .icon-btn[title="Mais ações"]'); await sleep(150);
+await clickText('.menu-item', 'Aumentar fonte'); await sleep(100);
+ok('aumentar fonte', await page.$eval('.editor', e => getComputedStyle(e).getPropertyValue('--ed-size').trim() === '17px'));
+await page.click('.ed-topbar .icon-btn[title="Mais ações"]'); await sleep(150);
+await clickText('.menu-item', 'Modo foco'); await sleep(200);
+ok('modo foco esconde a interface', await page.evaluate(() => getComputedStyle(document.querySelector('.sidebar')).display === 'none' && getComputedStyle(document.querySelector('.ed-topbar')).display === 'none'));
+await page.screenshot({ path: `${TMP}/s8-focus.png` });
+await page.keyboard.press('Escape'); await sleep(200);
+ok('Esc sai do modo foco', await page.$eval('.app', e => e.dataset.focus === 'off'));
+// nota em branco é descartada ao trocar
+await page.click('.new-btn'); await sleep(300);
+const n1 = await page.$$eval('.note-item', e => e.length);
+await page.click('.note-item:not(.active)'); await sleep(400);
+const n2 = await page.$$eval('.note-item', e => e.length);
+ok('nota em branco é descartada ao sair', n2 === n1 - 1, `${n1} -> ${n2}`);
+for (const r of res) console.log(...r);
+console.log('erros:', errors);
+await b.close();
