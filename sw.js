@@ -3,7 +3,7 @@
 //  - Online: sempre busca a versão mais nova publicada (revalida com o servidor) e atualiza o cache.
 //  - Offline, ou rede muito lenta (> 4 s): usa o que está guardado, então o app continua abrindo.
 // Assim uma atualização publicada no GitHub chega aos usuários sem precisar trocar o nome do cache.
-const CACHE = 'mv-anotacoes-web-v2.0.0';
+const CACHE = 'mv-anotacoes-web-v2.1.0';
 const NETWORK_TIMEOUT_MS = 4000;
 const ASSETS = [
   "./",
@@ -21,6 +21,7 @@ const ASSETS = [
   "js/domain/highlighter.js",
   "js/domain/history.js",
   "js/domain/html.js",
+  "js/domain/htmlsyntax.js",
   "js/domain/markdown.js",
   "js/domain/search.js",
   "js/domain/stats.js",
@@ -28,16 +29,19 @@ const ASSETS = [
   "js/domain/zip.js",
   "js/importers.js",
   "js/main.js",
+  "js/preview-shim.js",
   "js/platform.js",
   "js/store.js",
   "js/ui/dom.js",
+  "js/ui/codeview.js",
   "js/ui/draw.js",
   "js/ui/editor.js",
   "js/ui/html-preview.js",
   "js/ui/icons.js",
   "js/ui/preview.js",
   "js/ui/sheets.js",
-  "manifest.webmanifest"
+  "manifest.webmanifest",
+  "preview-frame.html"
 ];
 
 self.addEventListener('install', (e) => {

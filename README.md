@@ -45,6 +45,15 @@ O **MV Anotações** é um editor de notas em Markdown, com funcionamento **offl
 - Exportação em `.md`, `.txt`, `.html`, PDF, `.zip` e backup completo.
 - Botão voltar adaptado para navegador, celular e PWA.
 
+## Notas HTML (editor de código + prévia)
+
+- **Sem limite de linhas:** o editor desenha só as linhas visíveis (testado com 200 mil linhas).
+- Realce de HTML, CSS (`<style>`) e JavaScript (`<script>`), numeração de linhas, linha atual, busca com marcação.
+- Atalhos: `Tab`/`Shift+Tab` recuo · `Ctrl+/` comentar · `Ctrl+D` duplicar · `Alt+↑/↓` mover linhas · `Ctrl+Shift+K` apagar linha · `Ctrl+G` ir para a linha · `Ctrl+Enter` nova linha · `!`+`Tab` modelo HTML5.
+- Fecha tags (`<div>` → `</div>`), aspas e chaves automaticamente.
+- **Prévia isolada** que executa seus `<script>`, carrega CDNs/fontes, mostra erros no **Console** (com link para a linha), mantém a rolagem ao atualizar, tem larguras Celular/Tablet/Desktop, "Auto" ligado/desligado e abre em nova aba.
+- Arquivos: `preview-frame.html` + `js/preview-shim.js` (ponte da prévia), `js/ui/codeview.js` (editor), `js/domain/htmlsyntax.js` (realce).
+
 ## Acesse e instale
 
 Se o projeto estiver publicado no GitHub Pages, acesse:

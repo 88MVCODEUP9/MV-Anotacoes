@@ -136,7 +136,7 @@ export async function start(root = document.getElementById('app'), opts = {}) {
 
   // --- editor
   const editor = new Editor({
-    onBody: (text) => { const n = current(); if (!n) return; patchNote(n.id, { body: text }); if (mode !== 'edit') renderPreviewSoon(); updateTopbar(); },
+    onBody: (text) => { const n = current(); if (!n) return; patchNote(n.id, { body: text }); if (effectiveMode() !== 'edit') { if (n.kind === 'html') htmlPreview.update(text); else renderPreviewSoon(); } updateTopbar(); },
     onTitle: (t) => { const n = current(); if (n) { patchNote(n.id, { title: t }); if (mode === 'preview') renderPreviewSoon(); } },
     onTags: (tags) => { const n = current(); if (n) patchNote(n.id, { tags }); },
     onExternal: (what) => (what === 'attach' ? attachFiles() : drawNote()),
@@ -153,7 +153,7 @@ export async function start(root = document.getElementById('app'), opts = {}) {
     onWiki: (title) => openWiki(title),
     onAttachment: (id) => saveAttachment(id),
   });
-  const htmlPreview = new HtmlPreview({ loadAttachment: (id) => store.getAttachment(id) });
+  const htmlPreview = new HtmlPreview({ loadAttachment: (id) => store.getAttachment(id), onJump: (line) => { if (effectiveMode() === 'preview') setMode('edit'); editor.revealLine(line); } });
 
   const modeBtns = {};
   const modeSeg = h('div', { class: 'seg mode-seg', role: 'radiogroup', 'aria-label': 'Modo de visualização' });
@@ -319,7 +319,7 @@ export async function start(root = document.getElementById('app'), opts = {}) {
     const n = current();
     if (!n) return;
     if (n.kind === 'html') {
-      await htmlPreview.render(n.body || '');
+      await htmlPreview.render(n.body || '', { key: n.id });
       return;
     }
     await preview.render(effectiveMode() === 'preview' ? (n.title || '') : '', n.body);
@@ -733,7 +733,7 @@ export async function start(root = document.getElementById('app'), opts = {}) {
   const saveAll = () => { flush.cancel(); for (const id of pending) { const n = notes.get(id); if (n) store.putNote(n); } pending.clear(); };
   document.addEventListener('visibilitychange', () => { if (document.hidden) saveAll(); });
   window.addEventListener('pagehide', saveAll);
-  window.addEventListener('resize', debounce(() => { renderChrome(); editor.afterChange(false); if (effectiveMode() !== 'edit') renderPreview(); }, 150));
+  window.addEventListener('resize', debounce(() => { renderChrome(); editor.afterChange(false); if (effectiveMode() !== 'edit' && current()?.kind !== 'html') renderPreview(); }, 150));
   platform.onBackButton(() => {
     if (sheetDepth()) { closeTopSheet(); return true; }
     if (editor.find.open) { editor.closeFind(); return true; }

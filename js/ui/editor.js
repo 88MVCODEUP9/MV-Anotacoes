@@ -1,11 +1,13 @@
 // Editor Markdown: textarea + camada de realce ao vivo, barra de formatação, localizar/substituir,
 // menu "/", desfazer/refazer com agrupamento de digitação, Enter inteligente e etiquetas.
-import { h, debounce } from './dom.js';
+import { h, debounce, promptDialog } from './dom.js';
 import { icon } from './icons.js';
 import { apply, tab, smartEnter, FormatAction as A, edit } from '../domain/formatter.js';
 import { History, EditCoalescing } from '../domain/history.js';
-import { spans, lineHtmlList } from '../domain/highlighter.js'
-import { htmlHighlightLines } from '../domain/html.js';
+import { spans, lineHtmlList } from '../domain/highlighter.js';
+import { stateKind, openTagName, VOID_TAGS } from '../domain/htmlsyntax.js';
+import { defaultHtmlTemplate } from '../domain/html.js';
+import { CodeView } from './codeview.js';
 import { findAll, replaceAt, replaceAll } from '../domain/findreplace.js';
 import { counts, selectionCounts, parseTags } from '../domain/exporter.js';
 import { norm } from '../domain/search.js';
@@ -42,6 +44,11 @@ const SLASH = [
   { key: 'desenho', label: 'Desenhar', icon: 'draw', external: 'draw' },
 ];
 
+const PAIRS = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'" };
+const CLOSERS = new Set([')', ']', '}', '"', "'"]);
+const WORD = /[\p{L}\p{N}_]/u;
+const nf = new Intl.NumberFormat('pt-BR');
+
 function ins(e, str) {
   const t = e.text.slice(0, e.selStart) + str + e.text.slice(e.selEnd);
   const p = e.selStart + str.length;
@@ -64,6 +71,9 @@ export class Editor {
     this.docKind = 'md';
     this.build();
   }
+
+  /** Área de texto ativa: a do Markdown ou a do editor de código (HTML). */
+  get ta() { return this.docKind === 'html' ? this.code.ta : this.mta; }
 
   // ------------------------------------------------------------------ DOM
   build() {
@@ -99,16 +109,22 @@ export class Editor {
       }));
     }
 
+    const hb = (ic, label, fn) => h('button', { type: 'button', class: 'tb-btn', title: label, 'aria-label': label, html: icon(ic, 18), onmousedown: (e) => e.preventDefault(), onclick: fn });
     this.htmlToolbar = h('div', { class: 'ed-toolbar html-toolbar', role: 'toolbar', 'aria-label': 'Ferramentas HTML' },
       h('span', { class: 'tb-label', text: 'HTML' }),
-      h('button', { type: 'button', class: 'tb-btn', title: 'Recuar (Shift+Tab)', 'aria-label': 'Recuar', html: icon('outdent', 18), onmousedown: (e) => e.preventDefault(), onclick: () => this.indentSelection(true) }),
-      h('button', { type: 'button', class: 'tb-btn', title: 'Avançar (Tab)', 'aria-label': 'Avançar', html: icon('indent', 18), onmousedown: (e) => e.preventDefault(), onclick: () => this.indentSelection(false) }),
-      h('button', { type: 'button', class: 'tb-btn', title: 'Inserir <div>', 'aria-label': 'Inserir div', html: icon('code', 18), onmousedown: (e) => e.preventDefault(), onclick: () => this.wrapSelection('<div>\n', '\n</div>') }),
-      h('button', { type: 'button', class: 'tb-btn', title: 'Inserir parágrafo', 'aria-label': 'Inserir parágrafo', html: icon('type', 18), onmousedown: (e) => e.preventDefault(), onclick: () => this.wrapSelection('<p>', '</p>') }),
-      h('button', { type: 'button', class: 'tb-btn', title: 'Inserir link', 'aria-label': 'Inserir link', html: icon('link', 18), onmousedown: (e) => e.preventDefault(), onclick: () => this.wrapSelection('<a href=\"https://\">', '</a>') }),
-      h('button', { type: 'button', class: 'tb-btn', title: 'Inserir imagem', 'aria-label': 'Inserir imagem', html: icon('image', 18), onmousedown: (e) => e.preventDefault(), onclick: () => this.insertSnippet('<img src=\"\" alt=\"\">') }),
+      hb('outdent', 'Recuar (Shift+Tab)', () => this.indentSelection(true)),
+      hb('indent', 'Avançar (Tab)', () => this.indentSelection(false)),
       h('span', { class: 'tb-sep' }),
-      h('span', { class: 'muted small', text: 'Editor de código (HTML/CSS/JS)' }));
+      hb('comment', 'Comentar / descomentar (Ctrl+/)', () => this.toggleComment()),
+      hb('copy', 'Duplicar linha (Ctrl+D)', () => this.duplicateLines()),
+      hb('hash', 'Ir para a linha (Ctrl+G)', () => this.goToLine()),
+      h('span', { class: 'tb-sep' }),
+      hb('code', 'Envolver em <div>', () => this.wrapSelection('<div>\n', '\n</div>')),
+      hb('type', 'Envolver em <p>', () => this.wrapSelection('<p>', '</p>')),
+      hb('link', 'Inserir link', () => this.wrapSelection('<a href="https://">', '</a>')),
+      hb('image', 'Inserir imagem', () => this.insertSnippet('<img src="" alt="">')),
+      h('span', { class: 'tb-sep' }),
+      h('span', { class: 'muted small tb-hint', text: 'HTML · CSS · JS' }));
 
     // localizar e substituir
     this.findInput = h('input', { class: 'field sm', type: 'search', placeholder: 'Localizar', 'aria-label': 'Localizar', enterkeyhint: 'search' });
@@ -127,41 +143,45 @@ export class Editor {
     this.findInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.findStep(e.shiftKey ? -1 : 1); } if (e.key === 'Escape') this.closeFind(); });
     this.replaceInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.replaceOne(); } if (e.key === 'Escape') this.closeFind(); });
 
-    // área de texto com camada de realce
-    this.gutter = h('pre', { class: 'ed-gutter', 'aria-hidden': 'true' });
+    // Markdown: textarea com camada de realce (cresce com o texto; quem rola é a coluna .ed-scroll)
     this.hl = h('pre', { class: 'ed-hl', 'aria-hidden': 'true' });
-    this.ta = h('textarea', {
+    this.mta = h('textarea', {
       class: 'ed-ta', 'aria-label': 'Texto da nota', spellcheck: 'true', autocapitalize: 'sentences', autocomplete: 'off', autocorrect: 'on', rows: '1',
       placeholder: 'Escreva em Markdown… (digite / para comandos)',
     });
-    this.codeStack = h('div', { class: 'ed-code' }, this.hl, this.ta);
-    this.wrap = h('div', { class: 'ed-wrap' }, this.gutter, this.codeStack);
-    this.slashBox = h('div', { class: 'ed-slash', role: 'listbox', hidden: true });
+    this.wrap = h('div', { class: 'ed-wrap' }, this.hl, this.mta);
     this.scroll = h('div', { class: 'ed-scroll' }, this.wrap);
     this.scroll.addEventListener('pointerdown', (e) => {
-      if (e.target === this.scroll && !this.readOnly) { e.preventDefault(); this.ta.focus(); const n = this.ta.value.length; this.ta.setSelectionRange(n, n); }
+      if (e.target === this.scroll && !this.readOnly && this.docKind === 'md') { e.preventDefault(); this.mta.focus(); const n = this.mta.value.length; this.mta.setSelectionRange(n, n); }
     });
+    // HTML: editor de código virtualizado (sem limite de linhas)
+    this.code = new CodeView();
+    this.codeBox = h('div', { class: 'ed-codebox', hidden: true }, this.code.root);
+    this.slashBox = h('div', { class: 'ed-slash', role: 'listbox', hidden: true });
 
     this.status = h('div', { class: 'ed-status' }, h('span', { class: 'st-counts' }), h('span', { class: 'st-save', text: 'Salvo' }));
     this.stCounts = this.status.firstChild;
     this.stSave = this.status.lastChild;
 
     this.head = h('div', { class: 'ed-head' }, this.title, this.tagBox);
-    this.root = h('div', { class: 'editor' }, this.head, this.toolbar, this.htmlToolbar, this.findbar, this.scroll, this.slashBox, this.status);
+    this.root = h('div', { class: 'editor' }, this.head, this.toolbar, this.htmlToolbar, this.findbar, this.scroll, this.codeBox, this.slashBox, this.status);
 
-    this.bindTextarea();
+    this.scheduleHl = debounce(() => this.renderHl(), 16);
+    this.bindTextarea(this.mta);
+    this.bindTextarea(this.code.ta);
+    this.setDocKind('md');
     this.renderTags();
     if (!NATIVE_SIZING && typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { if (this.scroll.clientWidth) this.autosize(); }).observe(this.scroll);
   }
 
-  bindTextarea() {
-    const ta = this.ta;
+  bindTextarea(ta) {
     ta.addEventListener('input', (e) => this.onInput(e));
     ta.addEventListener('compositionstart', () => { this.composing = true; });
     ta.addEventListener('compositionend', () => { this.composing = false; this.onInput({ inputType: 'insertCompositionText' }); });
     ta.addEventListener('beforeinput', (e) => {
       if (e.inputType === 'historyUndo') { e.preventDefault(); this.undo(); }
       else if (e.inputType === 'historyRedo') { e.preventDefault(); this.redo(); }
+      else if (this.docKind === 'html') this.htmlBeforeInput(e);
     });
     ta.addEventListener('keydown', (e) => this.onKey(e));
     for (const ev of ['keyup', 'pointerup', 'select', 'focus']) ta.addEventListener(ev, () => this.onSelection());
@@ -175,8 +195,6 @@ export class Editor {
       const files = [...(e.dataTransfer?.files || [])];
       if (files.length && this.cb.onFiles) { e.preventDefault(); this.cb.onFiles(files); }
     });
-    ta.addEventListener('scroll', () => this.syncScroll());
-    this.scheduleHl = debounce(() => this.renderHl(), 16);
   }
 
   // ------------------------------------------------------------ estado/carga
@@ -187,43 +205,51 @@ export class Editor {
     this.root.classList.toggle('kind-md', !isHtml);
     this.toolbar.hidden = isHtml;
     this.htmlToolbar.hidden = !isHtml;
-    this.ta.placeholder = isHtml ? 'Escreva seu HTML aqui…' : 'Escreva em Markdown… (digite / para comandos)';
-    this.ta.spellcheck = isHtml ? false : this.ta.spellcheck;
-    this.ta.setAttribute('autocapitalize', isHtml ? 'off' : 'sentences');
-    this.ta.setAttribute('autocorrect', isHtml ? 'off' : 'on');
+    this.scroll.hidden = isHtml;
+    this.codeBox.hidden = !isHtml;
+    this.plain = false; this.root.classList.remove('plain');
+    this.closeSlash();
+    for (const b of this.htmlToolbar.querySelectorAll('button')) b.disabled = this.readOnly;
   }
 
   load(note) {
     this.setDocKind(note?.kind || 'md');
     this.title.value = note.title || '';
     const text = (note.body || '').replace(/\r\n?/g, '\n');
+    const other = this.docKind === 'html' ? this.mta : this.code.ta;
+    other.value = '';
+    this.hlLines = []; this.hl.replaceChildren();
     this.ta.value = text;
     this.hist = new History(edit(text, 0, 0));
     this.prevKind = null;
     this.find.matches = []; this.find.cur = -1;
     this.setTags(note.tags || [], false);
     this.closeSlash();
+    this.sizeTitle();
     this.afterChange(false);
     this.setReadOnly(note.trashed != null);
-    this.ta.scrollTop = 0;
+    this.ta.scrollTop = 0; this.ta.scrollLeft = 0;
     this.scroll.scrollTop = 0;
+    if (this.docKind === 'html') this.code.renderWindow(true);
     if (this.find.open) this.refreshFind(false);
   }
 
   setReadOnly(ro) {
     this.readOnly = ro;
-    this.ta.readOnly = ro;
+    this.mta.readOnly = ro; this.code.ta.readOnly = ro;
     this.title.readOnly = ro;
     this.tagInput.disabled = ro;
     this.toolbar.classList.toggle('disabled', ro);
     for (const b of this.toolbar.querySelectorAll('button,select')) b.disabled = ro;
+    for (const b of this.htmlToolbar.querySelectorAll('button')) b.disabled = ro;
     this.root.classList.toggle('readonly', ro);
   }
 
   setPrefs(prefs) {
     this.root.style.setProperty('--ed-size', prefs.fontSize + 'px');
     this.root.dataset.font = prefs.editorFont;
-    this.ta.spellcheck = !!prefs.spellcheck;
+    this.mta.spellcheck = !!prefs.spellcheck;
+    this.code.setSize(Math.round(prefs.fontSize * 0.95 * 10) / 10);
   }
 
   setSaveState(s) { this.stSave.textContent = s === 'saving' ? 'Salvando…' : 'Salvo'; this.stSave.dataset.state = s; }
@@ -245,6 +271,7 @@ export class Editor {
     this.hist.push(next, merge);
     this.prevKind = null;
     this.afterChange(true);
+    if (this.docKind === 'html') this.code.ensureCaretVisible();
   }
 
   onInput(e) {
@@ -258,7 +285,7 @@ export class Editor {
       const cont = smartEnter(oldState, next);
       if (cont) { next = cont; this.write(next); continued = true; }
     } else {
-      const cont = this.smartEnterHtml(oldState, next);
+      const cont = this.htmlEnter(oldState, next);
       if (cont) { next = cont; this.write(next); continued = true; }
     }
     const now = performance.now();
@@ -285,41 +312,38 @@ export class Editor {
     this.title.style.height = this.title.scrollHeight + 'px';
   }
 
-  // Com field-sizing (Chrome/WebView 123+) o navegador ajusta a altura sozinho; senão medimos aqui.
+  // Com field-sizing (Chrome/WebView 123+) o navegador ajusta a altura sozinho; senão medimos aqui. (Só Markdown.)
   autosize() {
     if (NATIVE_SIZING) return;
     this.sizeTitle();
-    this.ta.style.height = 'auto';
-    this.ta.style.height = this.ta.scrollHeight + 'px';
-  }
-
-  syncScroll() {
-    // gutter is in normal flow but should stay aligned visually via same line metrics;
-    // nothing to sync horizontally because both are in same wrap.
+    if (this.docKind === 'html') return;
+    this.mta.style.height = 'auto';
+    this.mta.style.height = this.mta.scrollHeight + 'px';
   }
 
   /** Atualiza a camada de realce trocando só as linhas que mudaram. */
   renderHl() {
     const text = this.ta.value;
-    const plain = this.docKind !== 'html' && text.length > PLAIN_AT;
+    // memória do desfazer: menos passos guardados em notas muito grandes
+    this.hist.limit = Math.max(40, Math.min(500, Math.floor(4e6 / Math.max(1, text.length))));
+    if (this.docKind === 'html') {
+      this.code.refresh();
+      this.code.setMarks(this.find.open ? this.find.matches : [], this.find.cur);
+      return;
+    }
+    const plain = text.length > PLAIN_AT;
     if (plain !== this.plain) {
       this.plain = plain;
       this.root.classList.toggle('plain', plain);
       this.hlLines = [];
       this.hl.replaceChildren();
     }
-    this.renderGutter();
     if (plain) {
       this.hl.replaceChildren();
       return;
     }
     const lines = text.split('\n');
-    let next;
-    if (this.docKind === 'html') {
-      next = this.htmlLineHtmlList(lines);
-    } else {
-      next = lineHtmlList(lines, spans(text), this.find.open ? this.find.matches : [], this.find.cur);
-    }
+    const next = lineHtmlList(lines, spans(text), this.find.open ? this.find.matches : [], this.find.cur);
     const prev = this.hlLines || [];
     let a = 0;
     while (a < prev.length && a < next.length && prev[a] === next[a]) a++;
@@ -334,57 +358,27 @@ export class Editor {
       this.hl.insertBefore(frag, kids[a] || null);
     }
     this.hlLines = next;
-    // memória do desfazer: menos passos guardados em notas muito grandes
-    this.hist.limit = Math.max(40, Math.min(500, Math.floor(4e6 / Math.max(1, text.length))));
-  }
-
-  htmlLineHtmlList(lines) {
-    // apply find highlights by wrapping matches after syntax highlighting? Simpler: do syntax then overlay find markers via string replace on plain segments is hard.
-    // We'll do: compute syntax html per line, then if find open, overlay by rebuilding from raw line with find spans.
-    const base = htmlHighlightLines(lines.join('\n'));
-    if (!this.find.open || !this.find.matches.length) return base;
-    // For simplicity/correctness with find, fall back to plain escaped + find marks when searching in HTML mode.
-    const text = lines.join('\n');
-    return this.plainFindLines(lines, this.find.matches, this.find.cur, text);
-  }
-
-  plainFindLines(lines, finds, current, full) {
-    // Build per-line ranges
-    const starts = [];
-    let o = 0;
-    for (let i = 0; i < lines.length; i++) { starts.push(o); o += lines[i].length + 1; }
-    const esc = (s) => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-    return lines.map((line, li) => {
-      const ls = starts[li]; const le = ls + line.length;
-      const lineFinds = [];
-      finds.forEach((f, idx) => { if (f.end > ls && f.start < le) lineFinds.push({ start: Math.max(0, f.start - ls), end: Math.min(line.length, f.end - ls), cur: idx === current }); });
-      if (!lineFinds.length) return esc(line);
-      lineFinds.sort((a,b)=>a.start-b.start);
-      let out = ''; let p = 0;
-      for (const f of lineFinds) { if (f.start < p) continue; out += esc(line.slice(p, f.start)); out += `<span class="${f.cur ? 'hl-find-cur' : 'hl-find'}">${esc(line.slice(f.start, f.end))}</span>`; p = f.end; }
-      out += esc(line.slice(p));
-      return out;
-    });
-  }
-
-  renderGutter() {
-    const n = (this.ta.value.match(/\n/g)?.length || 0) + 1;
-    if (this._gutterCount === n) return;
-    this._gutterCount = n;
-    let out = '';
-    for (let i = 1; i <= n; i++) out += `<span>${i}</span>`;
-    this.gutter.innerHTML = out;
   }
 
   updateStatus() {
-    const a = this.ta.selectionStart;
-    const b = this.ta.selectionEnd;
-    this.stCounts.textContent = (a !== b ? selectionCounts(this.ta.value.slice(a, b)) : counts(this.ta.value)) + (this.plain ? ' · realce desligado (nota muito grande)' : '');
+    const ta = this.ta;
+    const a = ta.selectionStart;
+    const b = ta.selectionEnd;
+    if (this.docKind === 'html') {
+      const { line, col } = this.code.lineCol(this.code.caretOffset());
+      let txt = `Ln ${nf.format(line + 1)}, Col ${nf.format(col + 1)}`;
+      if (a !== b) txt += ` · ${nf.format(b - a)} selecionados`;
+      txt += ` · ${nf.format(this.code.lineCount)} linhas · ${nf.format(ta.value.length)} caracteres`;
+      this.stCounts.textContent = txt;
+      return;
+    }
+    this.stCounts.textContent = (a !== b ? selectionCounts(ta.value.slice(a, b)) : counts(ta.value)) + (this.plain ? ' · realce desligado (nota muito grande)' : '');
   }
 
   onSelection() {
     const e = this.read();
     if (e.text === this.hist.current.text) this.hist.replaceCurrent(e);
+    if (this.docKind === 'html') this.code.updateActive();
     this.updateStatus();
     this.cb.onSelectionInfo?.(e);
   }
@@ -414,15 +408,23 @@ export class Editor {
     const prev = this.hist.undo();
     if (!prev) return;
     this.write(prev); this.prevKind = null; this.afterChange(true);
+    if (this.docKind === 'html') this.code.ensureCaretVisible();
   }
   redo() {
     const next = this.hist.redo();
     if (!next) return;
     this.write(next); this.prevKind = null; this.afterChange(true);
+    if (this.docKind === 'html') this.code.ensureCaretVisible();
   }
 
   /** Rola o editor até a posição (caractere) indicada, medindo a camada de realce. */
   revealOffset(off) {
+    if (this.docKind === 'html') {
+      this.ta.setSelectionRange(off, off);
+      this.code.updateActive();
+      this.code.revealLine(this.code.lineOfOffset(off), { center: true });
+      return;
+    }
     const probe = this.hl.cloneNode(false);
     probe.textContent = this.ta.value.slice(0, off) + '\u200b';
     probe.style.visibility = 'hidden';
@@ -434,6 +436,18 @@ export class Editor {
     probe.remove();
     this.ta.setSelectionRange(off, off);
     this.scroll.scrollTo({ top: Math.max(0, y - 80), behavior: 'smooth' });
+  }
+
+  /** Vai até a linha (1 = primeira) no editor de código e põe o cursor lá. */
+  revealLine(n) {
+    if (this.docKind !== 'html') return;
+    const line = Math.max(0, Math.min(this.code.lineCount - 1, (parseInt(n, 10) || 1) - 1));
+    const a = this.code.lineStart(line);
+    this.ta.focus({ preventScroll: true });
+    this.ta.setSelectionRange(a, this.code.lineEnd(line));
+    this.code.updateActive();
+    this.code.revealLine(line, { center: true });
+    this.updateStatus();
   }
 
   replaceAllText(text) {
@@ -450,6 +464,7 @@ export class Editor {
     }
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
+    if (this.docKind === 'html' && !this.readOnly && this.onKeyHtml(e, mod, k)) return;
     if (mod && !e.altKey) {
       if (this.docKind === 'md') {
         let action = null;
@@ -465,9 +480,25 @@ export class Editor {
     }
     if (e.key === 'Tab' && !mod && !e.altKey && !this.readOnly) {
       e.preventDefault();
-      if (this.docKind === 'html') this.indentSelection(e.shiftKey);
+      if (this.docKind === 'html') this.htmlTab(e.shiftKey);
       else this.commit(tab(this.read(), e.shiftKey));
     }
+  }
+
+  /** Atalhos do editor de código. Devolve true se tratou a tecla. */
+  onKeyHtml(e, mod, k) {
+    const stop = () => { e.preventDefault(); e.stopPropagation(); };
+    if (mod && !e.altKey) {
+      if (k === '/' && !e.shiftKey) { stop(); this.toggleComment(); return true; }
+      if (k === 'd' && !e.shiftKey) { stop(); this.duplicateLines(); return true; }
+      if (k === 'k' && e.shiftKey) { stop(); this.deleteLines(); return true; }
+      if (k === 'g' && !e.shiftKey) { stop(); this.goToLine(); return true; }
+      if (k === 'enter') { stop(); this.insertLineBreak(e.shiftKey); return true; }
+      if (k === ']') { stop(); this.indentSelection(false); return true; }
+      if (k === '[') { stop(); this.indentSelection(true); return true; }
+    }
+    if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { stop(); this.moveLines(e.key === 'ArrowUp' ? -1 : 1); return true; }
+    return false;
   }
 
   // ------------------------------------------------------------- menu "/"
@@ -534,41 +565,214 @@ export class Editor {
     this.setTags([...this.tags, ...parseTags(raw.replace(/\s+/g, '-'))], true);
   }
 
-  // -------------------------------------------------------- HTML helpers
-  smartEnterHtml(old, next) {
-    // auto-indent on Enter: keep indentation of previous line; add extra indent if previous line ends with opening tag
+  // -------------------------------------------------------- editor de código (HTML)
+  /** Tipo de contexto no deslocamento `off`: text | tag | attr | comment | css | js. */
+  ctxAt(off) {
+    const { line, col } = this.code.lineCol(off);
+    return stateKind(this.code.idx.stateAt(line, col));
+  }
+
+  /** Enter: mantém o recuo da linha anterior e abre um nível após tag/chave de abertura. */
+  htmlEnter(old, next) {
     if (next.selStart !== next.selEnd) return null;
     const pos = next.selStart;
-    if (pos < 1 || next.text[pos - 1] !== '\n') return null;
-    // ensure single-char insertion
-    if (next.text.length !== old.text.length + 1) return null;
-    if (next.text.slice(0, pos - 1) + next.text.slice(pos) !== old.text) return null;
-    const before = next.text.slice(0, pos - 1);
-    const lineStart = before.lastIndexOf('\n') + 1;
-    const prevLine = before.slice(lineStart);
-    const indent = (prevLine.match(/^\s*/) || [''])[0];
-    const opens = /<([A-Za-z][A-Za-z0-9:-]*)(?:\s[^<>]*?)?>\s*$/.exec(prevLine);
-    const closesNext = /^\s*<\//.test(next.text.slice(pos));
-    if (opens && !/^<\//.test(prevLine.trim()) && !/\/>$/.test(prevLine.trim())) {
-      const tag = opens[1].toLowerCase();
-      const voids = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
-      if (!voids.has(tag)) {
-        const inner = indent + '  ';
-        if (closesNext) {
-          const ins = inner + '\n' + indent;
-          const t = next.text.slice(0, pos) + ins + next.text.slice(pos);
-          return edit(t, pos + inner.length, pos + inner.length);
-        }
-        const ins = inner;
-        const t = next.text.slice(0, pos) + ins + next.text.slice(pos);
-        return edit(t, pos + ins.length, pos + ins.length);
+    const text = next.text;
+    if (pos < 1 || text[pos - 1] !== '\n' || text.length !== old.text.length + 1) return null;
+    if (text.slice(0, pos - 1) + text.slice(pos) !== old.text) return null;
+    const ls = text.lastIndexOf('\n', pos - 2) + 1;
+    const prevLine = text.slice(ls, pos - 1);
+    const eol = text.indexOf('\n', pos);
+    const after = text.slice(pos, eol < 0 ? undefined : eol);
+    const indent = /^[ \t]*/.exec(prevLine)[0];
+    const kind = this.ctxAt(old.selStart);
+    let opener = false; let closer = false;
+    const tag = /<([A-Za-z][A-Za-z0-9:-]*)(?:\s[^<>]*)?>\s*$/.exec(prevLine);
+    if (tag && !/\/>\s*$/.test(prevLine) && !VOID_TAGS.has(tag[1].toLowerCase())
+        && (kind !== 'css' && kind !== 'js' || /^(script|style)$/i.test(tag[1]))) {
+      opener = true;
+      closer = after.trimStart().toLowerCase().startsWith('</' + tag[1].toLowerCase());
+    } else if ((kind === 'css' || kind === 'js') && /[{\[(]\s*$/.test(prevLine)) {
+      opener = true;
+      closer = /^\s*[}\])]/.test(after);
+    }
+    if (!opener && !indent) return null;
+    const inner = opener ? indent + '  ' : indent;
+    const ins = closer ? inner + '\n' + indent : inner;
+    const t = text.slice(0, pos) + ins + text.slice(pos);
+    return edit(t, pos + inner.length, pos + inner.length);
+  }
+
+  /** Tab: expande "!" em um documento HTML5; senão recua. */
+  htmlTab(outdent) {
+    const e = this.read();
+    if (!outdent && e.selStart === e.selEnd) {
+      const ls = e.text.lastIndexOf('\n', e.selStart - 1) + 1;
+      if (e.text.slice(ls, e.selStart) === '!' && !e.text.slice(e.selStart, e.text.indexOf('\n', e.selStart) < 0 ? undefined : e.text.indexOf('\n', e.selStart)).trim()) {
+        const tpl = defaultHtmlTemplate(this.title.value || 'Documento');
+        const t = e.text.slice(0, ls) + tpl + e.text.slice(e.selStart);
+        const caret = ls + tpl.indexOf('<p>') + 3;
+        this.commit(edit(t, caret, caret + 'Comece a editar este projeto.'.length));
+        return;
       }
+      const col = e.selStart - ls; // sem seleção: avança até a próxima coluna par
+      const sp = ' '.repeat(2 - (col % 2));
+      this.commit(edit(e.text.slice(0, e.selStart) + sp + e.text.slice(e.selEnd), e.selStart + sp.length, e.selStart + sp.length));
+      return;
     }
-    if (indent) {
-      const t = next.text.slice(0, pos) + indent + next.text.slice(pos);
-      return edit(t, pos + indent.length, pos + indent.length);
+    this.indentSelection(outdent);
+  }
+
+  /** Pares automáticos, sobrescrita do fechamento, fechamento de tags e apagar par vazio. */
+  htmlBeforeInput(e) {
+    if (this.readOnly || this.composing || e.isComposing) return;
+    const ta = this.ta;
+    const a = ta.selectionStart; const b = ta.selectionEnd;
+    const v = ta.value;
+    if (e.inputType === 'deleteContentBackward') {
+      if (a === b && a > 0 && PAIRS[v[a - 1]] && v[a] === PAIRS[v[a - 1]] && this.ctxAt(a) !== 'text') {
+        e.preventDefault();
+        this.commit(edit(v.slice(0, a - 1) + v.slice(a + 1), a - 1, a - 1));
+      }
+      return;
     }
-    return null;
+    if (e.inputType !== 'insertText' || !e.data || e.data.length !== 1) return;
+    const ch = e.data;
+    const { line, col } = this.code.lineCol(a);
+    const st = this.code.idx.stateAt(line, col);
+    const kind = stateKind(st);
+    if (kind === 'comment') return;
+    if (a === b && CLOSERS.has(ch) && v[a] === ch && kind !== 'text') { // sobrescreve o fechamento já existente
+      e.preventDefault(); ta.setSelectionRange(a + 1, a + 1); this.onSelection(); return;
+    }
+    if (ch === '>' && a === b && kind === 'tag') {
+      const name = openTagName(st);
+      if (name && !VOID_TAGS.has(name) && v[a - 1] !== '/' && !v.slice(a, a + name.length + 3).toLowerCase().startsWith('</' + name)) {
+        e.preventDefault();
+        this.commit(edit(v.slice(0, a) + '></' + name + '>' + v.slice(b), a + 1, a + 1));
+      }
+      return;
+    }
+    const close = PAIRS[ch];
+    if (!close) return;
+    const quote = ch === '"' || ch === "'";
+    const allowed = kind === 'css' || kind === 'js' || (kind === 'tag' && quote);
+    if (!allowed) return;
+    if (a !== b) { // envolve a seleção
+      e.preventDefault();
+      this.commit(edit(v.slice(0, a) + ch + v.slice(a, b) + close + v.slice(b), a + 1, b + 1));
+      return;
+    }
+    const prev = v[a - 1] || ''; const nxt = v[a] || '';
+    if (quote && (WORD.test(prev) || WORD.test(nxt))) return;      // don't, it's, "a"b…
+    if (!quote && nxt && !/[\s)\]}>,;]/.test(nxt)) return;         // só fecha antes de espaço/fim/fechamento
+    e.preventDefault();
+    this.commit(edit(v.slice(0, a) + ch + close + v.slice(b), a + 1, a + 1));
+  }
+
+  /** Linhas tocadas pela seleção: [início da 1ª, fim da última (sem \n), índices]. */
+  selectedLines() {
+    const e = this.read();
+    const a = Math.min(e.selStart, e.selEnd); let b = Math.max(e.selStart, e.selEnd);
+    if (b > a && e.text[b - 1] === '\n') b--; // seleção que termina no começo da linha seguinte
+    const first = this.code.lineOfOffset(a); const last = this.code.lineOfOffset(b);
+    return { e, a, b, first, last, ls: this.code.lineStart(first), le: this.code.lineEnd(last) };
+  }
+
+  toggleComment() {
+    if (this.readOnly || this.docKind !== 'html') return;
+    const { e, a, b, first, last, ls, le } = this.selectedLines();
+    const text = e.text;
+    const kind = stateKind(this.code.idx.states[first] || 'T');
+    const lines = text.slice(ls, le).split('\n');
+    let next;
+    if (kind === 'js') {
+      const all = lines.filter((l) => l.trim()).every((l) => /^\s*\/\//.test(l));
+      next = lines.map((l) => (!l.trim() ? l : all ? l.replace(/^(\s*)\/\/ ?/, '$1') : l.replace(/^(\s*)/, '$1// '))).join('\n');
+    } else if (kind === 'css') {
+      const all = lines.filter((l) => l.trim()).every((l) => /^\s*\/\*.*\*\/\s*$/.test(l));
+      next = lines.map((l) => (!l.trim() ? l : all ? l.replace(/^(\s*)\/\* ?/, '$1').replace(/ ?\*\/\s*$/, '') : l.replace(/^(\s*)(.*?)\s*$/, '$1/* $2 */'))).join('\n');
+    } else {
+      const block = lines.join('\n');
+      const t = block.trim();
+      if (t.startsWith('<!--') && t.endsWith('-->')) next = block.replace(/<!-- ?/, '').replace(/ ?-->(\s*)$/, '$1');
+      else if (a !== b && e.text.slice(a, b).trim()) { // seleção parcial: comenta só o trecho
+        const sel = text.slice(a, b);
+        const t2 = text.slice(0, a) + '<!-- ' + sel + ' -->' + text.slice(b);
+        this.commit(edit(t2, a + 5, b + 5));
+        return;
+      } else next = block.replace(/^(\s*)/, '$1<!-- ').replace(/(\s*)$/, ' -->$1');
+    }
+    const nt = text.slice(0, ls) + next + text.slice(le);
+    const firstDelta = next.split('\n')[0].length - lines[0].length;
+    const total = next.length - (le - ls);
+    const na = Math.max(ls, a + firstDelta);
+    this.commit(edit(nt, na, a === b ? na : Math.max(na, b + total)));
+    this.ta.focus({ preventScroll: true });
+  }
+
+  duplicateLines() {
+    if (this.readOnly || this.docKind !== 'html') return;
+    const e = this.read();
+    if (e.selStart !== e.selEnd) { // duplica o trecho selecionado logo depois
+      const a = Math.min(e.selStart, e.selEnd); const b = Math.max(e.selStart, e.selEnd);
+      const sel = e.text.slice(a, b);
+      this.commit(edit(e.text.slice(0, b) + sel + e.text.slice(b), b, b + sel.length));
+      return;
+    }
+    const { ls, le } = this.selectedLines();
+    const row = e.text.slice(ls, le);
+    this.commit(edit(e.text.slice(0, le) + '\n' + row + e.text.slice(le), e.selStart + row.length + 1, e.selStart + row.length + 1));
+  }
+
+  deleteLines() {
+    if (this.readOnly || this.docKind !== 'html') return;
+    const { e, ls, le } = this.selectedLines();
+    const hasNext = le < e.text.length;
+    const from = hasNext ? ls : Math.max(0, ls - 1);
+    const to = hasNext ? le + 1 : le;
+    const t = e.text.slice(0, from) + e.text.slice(to);
+    const caret = Math.min(t.length, hasNext ? ls : from);
+    this.commit(edit(t, caret, caret));
+  }
+
+  moveLines(dir) {
+    if (this.readOnly || this.docKind !== 'html') return;
+    const { e, a, b, first, last, ls, le } = this.selectedLines();
+    const text = e.text;
+    if (dir < 0 && first === 0) return;
+    if (dir > 0 && last >= this.code.lineCount - 1) return;
+    const block = text.slice(ls, le);
+    let nt; let shift;
+    if (dir < 0) {
+      const ps = this.code.lineStart(first - 1); const pe = this.code.lineEnd(first - 1);
+      nt = text.slice(0, ps) + block + '\n' + text.slice(ps, pe) + text.slice(le);
+      shift = -(pe - ps + 1);
+    } else {
+      const ns = this.code.lineStart(last + 1); const ne = this.code.lineEnd(last + 1);
+      nt = text.slice(0, ls) + text.slice(ns, ne) + '\n' + block + text.slice(ne);
+      shift = ne - ns + 1;
+    }
+    this.commit(edit(nt, a + shift, b + shift));
+  }
+
+  insertLineBreak(above) {
+    if (this.readOnly || this.docKind !== 'html') return;
+    const { e, first, ls, le } = this.selectedLines();
+    const row = e.text.slice(this.code.lineStart(first), this.code.lineEnd(first));
+    const indent = /^[ \t]*/.exec(row)[0];
+    const at = above ? ls : le;
+    const t = above ? e.text.slice(0, at) + indent + '\n' + e.text.slice(at) : e.text.slice(0, at) + '\n' + indent + e.text.slice(at);
+    const caret = above ? at + indent.length : at + 1 + indent.length;
+    this.commit(edit(t, caret, caret));
+  }
+
+  async goToLine() {
+    if (this.docKind !== 'html') return;
+    const total = this.code.lineCount;
+    const cur = this.code.lineCol(this.code.caretOffset()).line + 1;
+    const v = await promptDialog({ title: 'Ir para a linha', label: `Número da linha (1–${nf.format(total)})`, value: String(cur), confirmLabel: 'Ir' });
+    if (v == null || v === '') { this.focus(); return; }
+    this.revealLine(v);
   }
 
   indentSelection(outdent = false) {
@@ -578,19 +782,20 @@ export class Editor {
     const s = Math.min(e.selStart, e.selEnd);
     const en = Math.max(e.selStart, e.selEnd);
     const ls = text.lastIndexOf('\n', s - 1) + 1;
-    const le = text.indexOf('\n', en);
+    const le = text.indexOf('\n', en > s && text[en - 1] === '\n' ? en - 1 : en);
     const end = le === -1 ? text.length : le;
     const block = text.slice(ls, end);
     const lines = block.split('\n');
     let deltaFirst = 0;
     const nextLines = lines.map((line, i) => {
       if (outdent) {
-        const m = line.match(/^  ?/); // remove up to 2 spaces
-        if (i === 0) deltaFirst = -(m ? m[0].length : 0);
-        return line.slice(m ? m[0].length : 0);
+        const m = /^(?:\t| {1,2})/.exec(line);
+        const n = m ? m[0].length : 0;
+        if (i === 0) deltaFirst = -n;
+        return line.slice(n);
       }
       if (i === 0) deltaFirst = 2;
-      return '  ' + line;
+      return line ? '  ' + line : line;
     });
     const replaced = nextLines.join('\n');
     const nt = text.slice(0, ls) + replaced + text.slice(end);
@@ -663,6 +868,7 @@ export class Editor {
     const m = this.find.matches[this.find.cur];
     if (!m) return;
     this.ta.setSelectionRange(m.start, m.end);
+    if (this.docKind === 'html') { this.code.updateActive(); this.code.revealLine(this.code.lineOfOffset(m.start), { center: true }); return; }
     this.hl.querySelector('.hl-find-cur')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
   replaceOne() {
