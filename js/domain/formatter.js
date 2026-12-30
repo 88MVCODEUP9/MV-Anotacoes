@@ -15,6 +15,14 @@ export const FormatAction = Object.freeze({
 
 /** TextEdit = { text, selStart, selEnd } */
 export const edit = (text, selStart, selEnd = selStart) => ({ text, selStart, selEnd });
+
+/** Insere texto colado no cursor (ou substituindo a seleção), sem qualquer limite de tamanho. */
+export function pasteText(input, text) {
+  const s = Math.min(input.selStart, input.selEnd);
+  const e = Math.max(input.selStart, input.selEnd);
+  const str = String(text ?? '').replace(/\r\n?/g, '\n');
+  return edit(input.text.slice(0, s) + str + input.text.slice(e), s + str.length, s + str.length);
+}
 const min = (e) => Math.min(e.selStart, e.selEnd);
 const max = (e) => Math.max(e.selStart, e.selEnd);
 const collapsed = (e) => e.selStart === e.selEnd;

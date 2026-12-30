@@ -2,7 +2,7 @@
 // menu "/", desfazer/refazer com agrupamento de digitação, Enter inteligente e etiquetas.
 import { h, debounce, promptDialog } from './dom.js';
 import { icon } from './icons.js';
-import { apply, tab, smartEnter, FormatAction as A, edit } from '../domain/formatter.js';
+import { apply, tab, smartEnter, pasteText, FormatAction as A, edit } from '../domain/formatter.js';
 import { History, EditCoalescing } from '../domain/history.js';
 import { spans, lineHtmlList } from '../domain/highlighter.js';
 import { stateKind, openTagName, VOID_TAGS } from '../domain/htmlsyntax.js';
@@ -13,6 +13,7 @@ import { counts, selectionCounts, parseTags } from '../domain/exporter.js';
 import { norm } from '../domain/search.js';
 
 const PLAIN_AT = 400000; // acima disso o realce é desligado para manter a digitação fluida
+const DEFER_HL_AT = 150000; // acima disso o realce sai do caminho da colagem para não travar nem cortar texto
 const NATIVE_SIZING = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content');
 
 const TOOLS = [
@@ -53,6 +54,16 @@ function ins(e, str) {
   const t = e.text.slice(0, e.selStart) + str + e.text.slice(e.selEnd);
   const p = e.selStart + str.length;
   return edit(t, p, p);
+}
+
+/** Converte HTML da área de transferência em texto simples preservando parágrafos/quebras. */
+function htmlToPlainText(html) {
+  const box = document.createElement('div');
+  box.innerHTML = html;
+  box.querySelectorAll('style,script,head,noscript').forEach((n) => n.remove());
+  box.querySelectorAll('br').forEach((n) => n.replaceWith('\n'));
+  box.querySelectorAll('p,div,li,tr,h1,h2,h3,h4,h5,h6,blockquote,pre,section,article,table').forEach((n) => n.append('\n'));
+  return (box.textContent || '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 export class Editor {
@@ -166,7 +177,7 @@ export class Editor {
     this.head = h('div', { class: 'ed-head' }, this.title, this.tagBox);
     this.root = h('div', { class: 'editor' }, this.head, this.toolbar, this.htmlToolbar, this.findbar, this.scroll, this.codeBox, this.slashBox, this.status);
 
-    this.scheduleHl = debounce(() => this.renderHl(), 16);
+    this.scheduleHl = debounce(() => this.paintHl(), 16);
     this.bindTextarea(this.mta);
     this.bindTextarea(this.code.ta);
     this.setDocKind('md');
@@ -175,6 +186,7 @@ export class Editor {
   }
 
   bindTextarea(ta) {
+    ta.removeAttribute('maxlength'); // colagem sempre sem limite de caracteres
     ta.addEventListener('input', (e) => this.onInput(e));
     ta.addEventListener('compositionstart', () => { this.composing = true; });
     ta.addEventListener('compositionend', () => { this.composing = false; this.onInput({ inputType: 'insertCompositionText' }); });
@@ -186,15 +198,34 @@ export class Editor {
     ta.addEventListener('keydown', (e) => this.onKey(e));
     for (const ev of ['keyup', 'pointerup', 'select', 'focus']) ta.addEventListener(ev, () => this.onSelection());
     ta.addEventListener('blur', () => this.closeSlash());
-    ta.addEventListener('paste', (e) => {
-      const files = [...(e.clipboardData?.files || [])];
-      if (files.length && this.cb.onFiles) { e.preventDefault(); this.cb.onFiles(files); }
-    });
+    ta.addEventListener('paste', (e) => this.onPaste(e));
     ta.addEventListener('dragover', (e) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
     ta.addEventListener('drop', (e) => {
       const files = [...(e.dataTransfer?.files || [])];
       if (files.length && this.cb.onFiles) { e.preventDefault(); this.cb.onFiles(files); }
     });
+  }
+
+  /**
+   * Colagem sem limite de tamanho: lê o texto inteiro da área de transferência e insere
+   * tudo num único passo de edição, sem depender de como o navegador/WebView entrega o paste.
+   */
+  onPaste(e) {
+    if (this.readOnly) return;
+    const data = e.clipboardData;
+    const files = [...(data?.files || [])];
+    let text = data?.getData('text/plain') || '';
+    if (!text) {
+      const html = data?.getData('text/html');
+      if (html) text = htmlToPlainText(html);
+    }
+    if (!text && !files.length) return; // sem dados: mantém o comportamento padrão do navegador
+    e.preventDefault();
+    if (text) {
+      this.commit(pasteText(this.read(), text));
+      this.ta.focus({ preventScroll: true });
+    }
+    if (files.length && this.cb.onFiles) this.cb.onFiles(files);
   }
 
   // ------------------------------------------------------------ estado/carga
@@ -252,7 +283,7 @@ export class Editor {
     this.code.setSize(Math.round(prefs.fontSize * 0.95 * 10) / 10);
   }
 
-  setSaveState(s) { this.stSave.textContent = s === 'saving' ? 'Salvando…' : 'Salvo'; this.stSave.dataset.state = s; }
+  setSaveState(s) { this.stSave.textContent = s === 'saving' ? 'Salvando…' : s === 'error' ? 'Erro ao salvar' : 'Salvo'; this.stSave.dataset.state = s; }
   getText() { return this.ta.value; }
   focus() { if (!this.readOnly) this.ta.focus({ preventScroll: false }); }
   get canUndo() { return this.hist.canUndo; }
@@ -325,12 +356,25 @@ export class Editor {
   renderHl() {
     const text = this.ta.value;
     // memória do desfazer: menos passos guardados em notas muito grandes
-    this.hist.limit = Math.max(40, Math.min(500, Math.floor(4e6 / Math.max(1, text.length))));
+    this.hist.limit = Math.max(5, Math.min(500, Math.floor(4e6 / Math.max(1, text.length))));
     if (this.docKind === 'html') {
       this.code.refresh();
       this.code.setMarks(this.find.open ? this.find.matches : [], this.find.cur);
       return;
     }
+    // colagens muito grandes não bloqueiam o evento de paste; o realce é pintado logo depois
+    if (text.length > DEFER_HL_AT) {
+      if (!this.paintPending) {
+        this.paintPending = true;
+        setTimeout(() => { this.paintPending = false; this.paintHl(); }, 60);
+      }
+      return;
+    }
+    this.paintHl();
+  }
+
+  paintHl() {
+    const text = this.ta.value;
     const plain = text.length > PLAIN_AT;
     if (plain !== this.plain) {
       this.plain = plain;

@@ -44,14 +44,30 @@ export async function start(root = document.getElementById('app'), opts = {}) {
   const markSaving = () => editor.setSaveState('saving');
   const flush = debounce(async () => {
     const ids = [...pending]; pending.clear();
-    for (const id of ids) {
-      const n = notes.get(id);
-      if (n) { await store.putNote(n); maybeSnapshot(n); }
+    try {
+      for (const id of ids) {
+        const n = notes.get(id);
+        if (n) { await store.putNote(n); maybeSnapshot(n).catch(() => {}); }
+      }
+      editor.setSaveState('saved');
+    } catch (err) {
+      console.error('Falha ao salvar nota:', err);
+      editor.setSaveState('error');
+      toast('Não foi possível salvar a nota. Verifique o espaço disponível no navegador.');
     }
-    editor.setSaveState('saved');
   }, 400);
   const scheduleSave = (n) => { pending.add(n.id); markSaving(); flush(); };
-  const flushNow = async () => { flush.cancel(); const ids = [...pending]; pending.clear(); for (const id of ids) { const n = notes.get(id); if (n) await store.putNote(n); } editor.setSaveState('saved'); };
+  const flushNow = async () => {
+    flush.cancel(); const ids = [...pending]; pending.clear();
+    try {
+      for (const id of ids) { const n = notes.get(id); if (n) await store.putNote(n); }
+      editor.setSaveState('saved');
+    } catch (err) {
+      console.error('Falha ao salvar nota:', err);
+      editor.setSaveState('error');
+      toast('Não foi possível salvar a nota. Verifique o espaço disponível no navegador.');
+    }
+  };
 
   function patchNote(id, patch, touch = true) {
     const n = notes.get(id);
