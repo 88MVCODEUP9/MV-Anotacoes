@@ -140,6 +140,18 @@ test('formatter: Enter inteligente, Tab', () => {
   assert.deepEqual(fmt.tab(edit('abc', 2), true), edit('abc', 2));
 });
 
+test('colagem inserta texto inteiro sem limite', () => {
+  assert.deepEqual(fmt.pasteText(edit('ab', 1, 1), 'X'), edit('aXb', 2));
+  assert.deepEqual(fmt.pasteText(edit('ab', 0, 2), 'X'), edit('X', 1));
+  assert.deepEqual(fmt.pasteText(edit('ab', 2), 'a\r\nb'), edit('aba\nb', 5));
+  const big = '# Projeto\n\n' + 'parágrafo longo com tabelas e links\n'.repeat(20000);
+  const r = fmt.pasteText(edit('', 0), big);
+  assert.equal(r.text.length, big.length);
+  assert.equal(r.text, big);
+  assert.equal(r.selStart, big.length);
+  assert.equal(r.selEnd, big.length);
+});
+
 test('histórico e agrupamento de digitação', () => {
   const h = new History('');
   h.push('a', false); h.push('ab', false);

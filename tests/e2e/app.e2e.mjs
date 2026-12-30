@@ -165,6 +165,22 @@ await page.keyboard.press('Escape'); await sleep(250);
 await page.screenshot({ path: `${TMP}/s7-light-gold.png` });
 await page.evaluate(() => { localStorage.setItem('mv-anotacoes.prefs', JSON.stringify({ theme: 'dark', accent: 'blue' })); });
 
+// 12b. colagem sem limite
+await page.click('.new-btn'); await sleep(150);
+await page.evaluate(() => [...document.querySelectorAll('.menu-item')].find((b) => b.textContent.includes('Markdown')).click());
+await sleep(250);
+const pasteBig = '# **Projeto Harry Potter**\n\n' + 'Texto longo com | tabela | e **negrito**.\n\n'.repeat(500);
+await page.evaluate((txt) => {
+  const ta = document.querySelector('.ed-ta');
+  ta.focus(); ta.setSelectionRange(0, 0);
+  const dt = new DataTransfer();
+  dt.setData('text/plain', txt);
+  ta.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+}, pasteBig);
+await sleep(700);
+ok('colagem extensa cola o texto inteiro', (await ta()) === pasteBig, `${(await ta()).length} vs ${pasteBig.length}`);
+ok('editor sem maxlength', await page.$eval('.ed-ta', (e) => !e.hasAttribute('maxlength')));
+
 // 13. service worker / offline
 await page.reload({ waitUntil: 'networkidle0' }); await sleep(800);
 const sw = await page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration()));

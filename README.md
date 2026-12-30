@@ -35,7 +35,7 @@ O **MV Anotações** é um editor de notas em Markdown, com funcionamento **offl
 
 ## Recursos
 
-- Editor Markdown com pré-visualização dividida ou em tela cheia.
+- Editor Markdown com pré-visualização dividida ou em tela cheia e colagem sem limite de tamanho (texto inteiro da área de transferência, inclusive notas longas).
 - Busca com operadores como `tag:estudo`, `is:fixada`, `has:tarefa`, `after:2026-01-01` e `before:2026-12-31`.
 - Etiquetas, links entre notas no formato `[[nome da nota]]`, tarefas, tabelas, código e imagens.
 - Calendário, nota diária, estatísticas e histórico de versões.
